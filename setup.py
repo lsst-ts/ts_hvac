@@ -13,25 +13,16 @@
 #
 # This program is distributed in the hope that it will be useful,
 # but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
 # GNU General Public License for more details.
 #
 # You should have received a copy of the GNU General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-from importlib import metadata
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import setuptools
 import setuptools_scm
 
-scm_version = metadata.version("setuptools_scm")
-
-if scm_version.startswith("8"):
-    setuptools.setup(
-        version=setuptools_scm.get_version(
-            version_file="python/lsst/ts/hvac/version.py",
-            relative_to="pyproject.toml",
-        )
-    )
-else:
-    setuptools.setup(version=setuptools_scm.get_version(write_to="python/lsst/ts/hvac/version.py"))
+setuptools.setup(
+    version=setuptools_scm.get_version(write_to="python/lsst/ts/hvac/version.py"),
+    local_scheme="no-local-version",
+)

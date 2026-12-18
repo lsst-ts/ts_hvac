@@ -36,6 +36,12 @@ LSST_GENERAL_TOPIC = "LSST/#"
 # Time to wait for the message event [sec].
 MESSAGE_EVENT_TIMEOUT = 10
 
+# Delay between reconnect attempts [sec].
+RECONNECT_DELAY = 1
+
+# Maximum number of reconnect attempts before giving up.
+MAX_NUM_RECONNECTS = 5
+
 
 class MqttClient(BaseMqttClient):
     """Client class to connect to the HVAC MQTT server.
@@ -54,35 +60,53 @@ class MqttClient(BaseMqttClient):
         self.threading_lock = threading.Lock()
         self.host = host
         self.port = port
-        self.client: mqtt.Client | None = None
-        self.pub_ack_events: dict[int, asyncio.Event] = dict()
-        self.disconnect_event = asyncio.Event()
-        self.monitor_disconnect_event_task: asyncio.Task | None = None
-        self.message_event = asyncio.Event()
-        self.monitor_message_event_task: asyncio.Task | None = None
-        self.log.debug("MqttClient constructed.")
 
-    async def connect(self) -> None:
-        """Connect the client to the MQTT server."""
         self.client = mqtt.Client(
-            callback_api_version=CallbackAPIVersion.VERSION2, clean_session=True, reconnect_on_failure=False
+            callback_api_version=CallbackAPIVersion.VERSION2,
+            clean_session=True,
+            reconnect_on_failure=False,
         )
         self.client.on_connect = self.on_connect
         self.client.on_disconnect = self.on_disconnect
         self.client.on_message = self.on_message
         self.client.on_publish = self.on_publish
-        self.client.connect(self.host, self.port)
-        self.client.loop_start()
-        self.client.subscribe(LSST_GENERAL_TOPIC)
 
-        self.disconnect_event.clear()
-        self.should_monitor_disconnect_event = True
-        if self.monitor_disconnect_event_task is None or self.monitor_disconnect_event_task.done():
-            self.monitor_disconnect_event_task = asyncio.create_task(self.monitor_disconnect_event())
+        self.pub_ack_events: dict[int, asyncio.Event] = dict()
+        self.disconnect_event = asyncio.Event()
+        self.monitor_disconnect_event_task: asyncio.Task | None = None
+        self.should_monitor_disconnect_event = False
+        self.message_event = asyncio.Event()
+        self.monitor_message_event_task: asyncio.Task | None = None
+        self.log.info("MqttClient constructed.")
 
-        self.connected = True
-        self.monitor_message_event_task = asyncio.create_task(self.monitor_message_event())
-        self.log.debug("Connected.")
+    async def connect(self) -> None:
+        """Connect the client to the MQTT server."""
+        num_reconnects = 0
+
+        while num_reconnects < MAX_NUM_RECONNECTS:
+            num_reconnects += 1
+            self.log.info(f"Trying to connect attempt {num_reconnects} out of {MAX_NUM_RECONNECTS}.")
+            try:
+                self.client.connect(self.host, self.port)
+                self.client.loop_start()
+                self.client.subscribe(LSST_GENERAL_TOPIC)
+
+                self.disconnect_event.clear()
+                self.should_monitor_disconnect_event = True
+                if self.monitor_disconnect_event_task is None or self.monitor_disconnect_event_task.done():
+                    self.monitor_disconnect_event_task = asyncio.create_task(self.monitor_disconnect_event())
+
+                self.connected = True
+                self.monitor_message_event_task = asyncio.create_task(self.monitor_message_event())
+                self.log.info("Connected.")
+                break
+            except BaseException:
+                if num_reconnects >= MAX_NUM_RECONNECTS:
+                    self.log.exception(f"Unable to connect after {MAX_NUM_RECONNECTS} attempts. Giving up.")
+                    raise
+
+                self.log.warning(f"Connect failed. Retrying in {RECONNECT_DELAY} seconds.")
+                await asyncio.sleep(RECONNECT_DELAY)
 
     async def monitor_disconnect_event(self) -> None:
         """Monitor unexpected disconnections and connect again if
@@ -109,19 +133,29 @@ class MqttClient(BaseMqttClient):
 
     async def reconnect(self) -> None:
         self.should_monitor_disconnect_event = True
-        await self.disconnect()
+        await self.disconnect_for_reconnect()
         await self.connect()
 
     async def disconnect(self) -> None:
         """Disconnect the client from the MQTT server."""
-        assert self.client is not None
+        self.log.info("Disconnecting.")
         self.client.loop_stop()
         self.client.disconnect()
         self.connected = False
         if not self.should_monitor_disconnect_event:
             self.disconnect_event.set()
         self.message_event.clear()
-        self.log.debug("Disconnected.")
+        self.log.info("Disconnected.")
+
+    async def disconnect_for_reconnect(self) -> None:
+        """Disconnect the client from the MQTT server so it can reconnect
+        again."""
+        self.log.info("Disconnecting for reconnect.")
+        self.client.loop_stop()
+        self.client.disconnect()
+        self.connected = False
+        self.message_event.clear()
+        self.log.info("Disconnected for reconnect.")
 
     def on_message(self, client: mqtt.Client, userdata: typing.Any, msg: mqtt.MQTTMessage) -> None:
         """Callback for when an MQTT message arrives.
@@ -140,7 +174,7 @@ class MqttClient(BaseMqttClient):
         self.msgs.append(msg)
         if not self.message_event.is_set():
             self.log.info("First message received.")
-            self.message_event.set()
+            self.running_loop.call_soon_threadsafe(self.message_event.set)
 
     def on_publish(
         self,
@@ -235,7 +269,7 @@ class MqttClient(BaseMqttClient):
         else:
             self.log.error(f"Disconnected with {disconnect_flags=}, {reason_code=}.")
             self.should_monitor_disconnect_event = True
-            self.disconnect_event.set()
+            self.running_loop.call_soon_threadsafe(self.disconnect_event.set)
 
     async def publish_mqtt_message(
         self, topic: str, payload: str, qos: int = 1, timeout: float = 5.0
@@ -262,7 +296,6 @@ class MqttClient(BaseMqttClient):
         is_published: `bool`
             True if the message was published successfully.
         """
-        assert self.client is not None
         self.log.debug(f"Sending message with {topic=!r} and {payload=!r}.")
         event = asyncio.Event()
         with self.threading_lock:

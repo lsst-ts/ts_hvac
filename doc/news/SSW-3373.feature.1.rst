@@ -1,0 +1,1 @@
+Added a feature to detect no incoming messages on connecting to the MQTT broker and to automatically reconnect.

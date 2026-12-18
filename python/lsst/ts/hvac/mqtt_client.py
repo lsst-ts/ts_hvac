@@ -27,10 +27,10 @@ import threading
 import typing
 
 import paho.mqtt.client as mqtt
+from paho.mqtt.enums import CallbackAPIVersion
 
 from .base_mqtt_client import BaseMqttClient
 
-LSST_CLIENT_ID = "LSST"
 LSST_GENERAL_TOPIC = "LSST/#"
 
 
@@ -51,26 +51,52 @@ class MqttClient(BaseMqttClient):
         self.threading_lock = threading.Lock()
         self.host = host
         self.port = port
-        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+        self.client: mqtt.Client | None = None
         self.pub_ack_events: dict[int, asyncio.Event] = dict()
+        self.disconnect_event = asyncio.Event()
+        self.monitor_disconnect_event_task: asyncio.Task | None = None
         self.log.debug("MqttClient constructed.")
 
     async def connect(self) -> None:
         """Connect the client to the MQTT server."""
-        self.client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+        self.client = mqtt.Client(
+            callback_api_version=CallbackAPIVersion.VERSION2, clean_session=True, reconnect_on_failure=False
+        )
+        self.client.on_connect = self.on_connect
+        self.client.on_disconnect = self.on_disconnect
         self.client.on_message = self.on_message
         self.client.on_publish = self.on_publish
         self.client.connect(self.host, self.port)
         self.client.loop_start()
         self.client.subscribe(LSST_GENERAL_TOPIC)
+
+        self.disconnect_event.clear()
+        self.should_monitor_disconnect_event = True
+        if self.monitor_disconnect_event_task is None or self.monitor_disconnect_event_task.done():
+            self.monitor_disconnect_event_task = asyncio.create_task(self.monitor_disconnect_event())
+
         self.connected = True
         self.log.debug("Connected.")
 
+    async def monitor_disconnect_event(self) -> None:
+        """Monitor unexpected disconnections and connect again if
+        necessary."""
+        self.log.info("Start monitoring unexpected disconnections.")
+        while self.should_monitor_disconnect_event:
+            await self.disconnect_event.wait()
+            await self.disconnect()
+            if self.should_monitor_disconnect_event:
+                await self.connect()
+        self.log.info("Stopped monitoring unexpected disconnections.")
+
     async def disconnect(self) -> None:
         """Disconnect the client from the MQTT server."""
+        assert self.client is not None
         self.client.loop_stop()
         self.client.disconnect()
         self.connected = False
+        if not self.should_monitor_disconnect_event:
+            self.disconnect_event.set()
         self.log.debug("Disconnected.")
 
     def on_message(self, client: mqtt.Client, userdata: typing.Any, msg: mqtt.MQTTMessage) -> None:
@@ -125,6 +151,65 @@ class MqttClient(BaseMqttClient):
         if event:
             self.running_loop.call_soon_threadsafe(event.set)
 
+    def on_connect(
+        self,
+        client: mqtt.Client,
+        userdata: typing.Any,
+        connect_flags: mqtt.ConnectFlags,
+        reason_code: mqtt.ReasonCode,
+        properties: mqtt.Properties,
+    ) -> None:
+        """Callback for when the client connects to the MQTT broker.
+
+        Parameters
+        ----------
+        client: `mqtt.Client`
+            The client instance for this callback.
+        userdata:
+            The private user data as set in Client() or with user_data_set().
+        connect_flags: `mqtt.ConnectFlags`
+            Connect flags returned by the broker.
+        reason_code: `mqtt.ReasonCode`
+            The reason code returned by the broker.
+        properties: `mqtt.Properties`
+            MQTT v5.0 properties returned by the broker.
+        """
+        if reason_code == 0:
+            self.log.info(f"Connected successfully with {connect_flags=}, {reason_code=}.")
+        else:
+            self.log.error(f"Connected unsuccessfully with {connect_flags=}, {reason_code=}.")
+
+    def on_disconnect(
+        self,
+        client: mqtt.Client,
+        userdata: typing.Any,
+        disconnect_flags: mqtt.DisconnectFlags,
+        reason_code: mqtt.ReasonCode,
+        properties: mqtt.Properties,
+    ) -> None:
+        """Callback for when the client disconnects from the MQTT broker.
+
+        Parameters
+        ----------
+        client: `mqtt.Client`
+            The client instance for this callback.
+        userdata:
+            The private user data as set in Client() or with user_data_set().
+        disconnect_flags: `mqtt.DisconnectFlags`
+            Disconnect flags returned by the broker.
+        reason_code: `mqtt.ReasonCode`
+            The reason code returned by the broker.
+        properties: `mqtt.Properties`
+            MQTT v5.0 properties returned by the broker.
+        """
+        if reason_code == 0:
+            self.log.info("Clean disconnect.")
+            self.should_monitor_disconnect_event = False
+        else:
+            self.log.error(f"Disconnected with {disconnect_flags=}, {reason_code=}.")
+            self.should_monitor_disconnect_event = True
+            self.disconnect_event.set()
+
     async def publish_mqtt_message(
         self, topic: str, payload: str, qos: int = 1, timeout: float = 5.0
     ) -> bool:
@@ -150,6 +235,7 @@ class MqttClient(BaseMqttClient):
         is_published: `bool`
             True if the message was published successfully.
         """
+        assert self.client is not None
         self.log.debug(f"Sending message with {topic=!r} and {payload=!r}.")
         event = asyncio.Event()
         with self.threading_lock:

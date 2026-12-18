@@ -33,6 +33,9 @@ from .base_mqtt_client import BaseMqttClient
 
 LSST_GENERAL_TOPIC = "LSST/#"
 
+# Time to wait for the message event [sec].
+MESSAGE_EVENT_TIMEOUT = 10
+
 
 class MqttClient(BaseMqttClient):
     """Client class to connect to the HVAC MQTT server.
@@ -55,6 +58,8 @@ class MqttClient(BaseMqttClient):
         self.pub_ack_events: dict[int, asyncio.Event] = dict()
         self.disconnect_event = asyncio.Event()
         self.monitor_disconnect_event_task: asyncio.Task | None = None
+        self.message_event = asyncio.Event()
+        self.monitor_message_event_task: asyncio.Task | None = None
         self.log.debug("MqttClient constructed.")
 
     async def connect(self) -> None:
@@ -76,6 +81,7 @@ class MqttClient(BaseMqttClient):
             self.monitor_disconnect_event_task = asyncio.create_task(self.monitor_disconnect_event())
 
         self.connected = True
+        self.monitor_message_event_task = asyncio.create_task(self.monitor_message_event())
         self.log.debug("Connected.")
 
     async def monitor_disconnect_event(self) -> None:
@@ -89,6 +95,23 @@ class MqttClient(BaseMqttClient):
                 await self.connect()
         self.log.info("Stopped monitoring unexpected disconnections.")
 
+    async def monitor_message_event(self) -> None:
+        """Wait for the first incoming message and reconnect if it takes too
+        long to arrive."""
+        self.log.info("Waiting for the first message to arrive.")
+        try:
+            async with asyncio.timeout(MESSAGE_EVENT_TIMEOUT):
+                await self.message_event.wait()
+                self.log.info("First message received.")
+        except TimeoutError:
+            self.log.exception("Timeout waiting for the first message to arrive. Reconnecting.")
+            asyncio.create_task(self.reconnect())
+
+    async def reconnect(self) -> None:
+        self.should_monitor_disconnect_event = True
+        await self.disconnect()
+        await self.connect()
+
     async def disconnect(self) -> None:
         """Disconnect the client from the MQTT server."""
         assert self.client is not None
@@ -97,6 +120,7 @@ class MqttClient(BaseMqttClient):
         self.connected = False
         if not self.should_monitor_disconnect_event:
             self.disconnect_event.set()
+        self.message_event.clear()
         self.log.debug("Disconnected.")
 
     def on_message(self, client: mqtt.Client, userdata: typing.Any, msg: mqtt.MQTTMessage) -> None:
@@ -114,6 +138,9 @@ class MqttClient(BaseMqttClient):
             The MQTT message that holds the topic and payload.
         """
         self.msgs.append(msg)
+        if not self.message_event.is_set():
+            self.log.info("First message received.")
+            self.message_event.set()
 
     def on_publish(
         self,

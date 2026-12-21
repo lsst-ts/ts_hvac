@@ -1,1 +1,0 @@
-Added a feature to detect unexpected disconnections and to automatically connect again.

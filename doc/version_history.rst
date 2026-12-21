@@ -8,6 +8,32 @@ Version History
 
 .. towncrier release notes start
 
+v0.22.0 (2026-12-19)
+====================
+
+New Features
+------------
+
+- Added a feature to detect no incoming messages on connecting to the MQTT broker and to automatically reconnect. (`SSW-3373 <https://rubinobs.atlassian.net//browse/SSW-3373>`_)
+- Added a feature to detect unexpected disconnections and to automatically connect again. (`SSW-3373 <https://rubinobs.atlassian.net//browse/SSW-3373>`_)
+
+
+Performance Enhancement
+-----------------------
+
+- Fixed the unit of a telemetry item of two air handling units. (`OSW-2702 <https://rubinobs.atlassian.net//browse/OSW-2702>`_)
+- Ensured that random SAL topic names are used. (`OSW-2793 <https://rubinobs.atlassian.net//browse/OSW-2793>`_)
+- In setup.py set local scheme to no local version. (`SSW-3097 <https://rubinobs.atlassian.net//browse/SSW-3097>`_)
+- Improved log handling of the run_hvac script. (`SSW-3373 <https://rubinobs.atlassian.net//browse/SSW-3373>`_)
+
+
+Other Changes and Additions
+---------------------------
+
+- Updated all Python license headers. (`OSW-2863 <https://rubinobs.atlassian.net//browse/OSW-2863>`_)
+- Added pytest asyncio_default_fixture_loop_scope to pyproject.toml. (`SSW-3373 <https://rubinobs.atlassian.net//browse/SSW-3373>`_)
+
+
 v0.21.3 (2026-06-25)
 ====================
 
